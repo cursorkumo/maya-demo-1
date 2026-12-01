@@ -6,6 +6,8 @@ MAYA_DB.APP.DEMO_CHAT プロシージャだけを呼び出す。
 import hmac
 import json
 import uuid
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import snowflake.connector
 import streamlit as st
@@ -14,11 +16,38 @@ from cryptography.hazmat.primitives import serialization
 st.set_page_config(page_title="ご当地AI MAYA", page_icon="🌊", layout="centered")
 
 ERRORS = {
-    "daily_cap": "今日はたくさんお話ししてもろたから、MAYAはひと休み中やねん。また明日来てな。",
-    "session_cap": "いっぱい話してくれてありがとう！このデモではここまでやねん。",
-    "too_long": "ちょっと長すぎるみたい。500文字以内で話してな。",
-    "empty": "何か話しかけてな。",
+    "daily_cap": "今日はたくさんお話ししたから、MAYAはひと休み中なの。また明日来てね。",
+    "session_cap": "いっぱいお話ししてくれてありがとう。このデモはここまでなんだ。",
+    "too_long": "ちょっと長いみたい。500文字までで教えてね。",
+    "empty": "なにか話しかけてね。",
 }
+
+GREETINGS = {
+    "朝": "おはよう。今日は何をするの？",
+    "昼": "こんにちは。今日お昼ご飯何食べるの？もう食べた？",
+    "夜": "こんばんは。今日どんな一日だった？何かいいもの見た？聞いた？",
+}
+
+
+# ---------- 時間帯（見ている人のブラウザのタイムゾーンで判定） ----------
+def local_now() -> datetime:
+    tz = None
+    try:
+        tz = st.context.timezone
+    except AttributeError:
+        pass
+    try:
+        return datetime.now(ZoneInfo(tz or "Asia/Tokyo"))
+    except Exception:
+        return datetime.now(ZoneInfo("Asia/Tokyo"))
+
+
+def time_band(hour: int) -> str:
+    if 4 <= hour <= 10:
+        return "朝"
+    if 11 <= hour <= 16:
+        return "昼"
+    return "夜"
 
 
 # ---------- 合言葉チェック（QRコードのURLに ?code=... として埋め込む） ----------
@@ -52,16 +81,35 @@ def get_conn():
     )
 
 
-def chat(text: str, history: str) -> dict:
+def chat(text: str, history: str, band: str) -> dict:
     cur = get_conn().cursor()
     try:
         cur.execute(
-            "CALL MAYA_DB.APP.DEMO_CHAT(%s, %s, %s)",
-            (st.session_state.session_id, text, history),
+            "CALL MAYA_DB.APP.DEMO_CHAT(%s, %s, %s, %s)",
+            (st.session_state.session_id, text, history, band),
         )
         return json.loads(cur.fetchone()[0])
     finally:
         cur.close()
+
+
+def start_session() -> None:
+    band = time_band(local_now().hour)
+    st.session_state.session_id = "demo-" + str(uuid.uuid4())
+    st.session_state.band = band
+    st.session_state.ended = False
+    st.session_state.article = None
+    st.session_state.messages = [{"role": "assistant", "content": GREETINGS[band]}]
+
+
+def show_article(a: dict) -> None:
+    with st.container(border=True):
+        st.markdown(f"**MAYAのききがき　「{a.get('title', '')}」**")
+        st.write(a.get("article", ""))
+        facts = [("いつ", a.get("when")), ("どこで", a.get("where")),
+                 ("だれと", a.get("who")), ("なにを", a.get("what")),
+                 ("おぼえていること", a.get("senses"))]
+        st.caption("　".join(f"{k}：{v}" for k, v in facts if v))
 
 
 # ---------- UI ----------
@@ -73,47 +121,50 @@ if not authorized():
     st.stop()
 
 if "session_id" not in st.session_state:
-    st.session_state.session_id = "demo-" + str(uuid.uuid4())
-    st.session_state.messages = []
+    start_session()
 
 with st.expander("MAYAについて"):
     st.markdown(
         "- 話した内容は**個人情報を自動でマスク**してから、街の知恵として保存されます。\n"
         "- 生の発言データは**24時間以内に自動削除**されます。\n"
-        "- 氏名・電話番号・住所などは入力しないでね。\n"
+        "- 氏名・電話番号・住所などは入力しないでください。\n"
+        "- MAYAは気まぐれなので、話の途中でどこかへ行ってしまうことがあります。\n"
         "- これは検証用のデモです。"
     )
-
-if not st.session_state.messages:
-    with st.chat_message("assistant", avatar="🌊"):
-        st.markdown("こんにちは、MAYAやで。今日はどないしはったん？ 嬉しかったこと、困ってること、昔の思い出…なんでも聞かせてな。")
 
 for m in st.session_state.messages:
     with st.chat_message(m["role"], avatar="🌊" if m["role"] == "assistant" else None):
         st.markdown(m["content"])
 
+if st.session_state.ended:
+    if st.session_state.article:
+        show_article(st.session_state.article)
+    st.caption("MAYAはどこかへ行っちゃった。")
+    if st.button("またMAYAとお話しする"):
+        start_session()
+        st.rerun()
+    st.stop()
+
 if prompt := st.chat_input("MAYAに話しかける…", max_chars=500):
-    history = "\n".join(f"{m['role']}: {m['content']}" for m in st.session_state.messages[-6:])
+    history = "\n".join(f"{m['role']}: {m['content']}" for m in st.session_state.messages)
     st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
         st.markdown(prompt)
 
     with st.chat_message("assistant", avatar="🌊"):
-        with st.spinner("街のみんなの話を思い出してるよ…"):
+        with st.spinner("考えてるよ…"):
             try:
-                res = chat(prompt, history)
+                res = chat(prompt, history, st.session_state.band)
             except Exception:
                 res = {"error": "system"}
         if "error" in res:
-            answer = ERRORS.get(res["error"], "ごめんな、ちょっと調子が悪いみたい。少し待ってからもう一回話しかけてな。")
-            st.markdown(answer)
+            answer = ERRORS.get(res["error"], "ごめんね、ちょっと調子が悪いみたい。少し待ってから、もう一回話しかけてね。")
         else:
             answer = res["answer"]
-            st.markdown(answer)
-            stories = res.get("stories") or []
-            if stories:
-                with st.expander("参考にした街のエピソード（匿名化済み）"):
-                    for s in stories:
-                        st.markdown(f"**{s.get('CATEGORY', '')}・{s.get('EMOTION', '')}**（{s.get('LOCATION', '')}）")
-                        st.caption(s["STORY_CONTENT"])
+        st.markdown(answer)
     st.session_state.messages.append({"role": "assistant", "content": answer})
+
+    if res.get("ended"):
+        st.session_state.ended = True
+        st.session_state.article = res.get("article")
+        st.rerun()
