@@ -5,6 +5,7 @@ MAYA_DB.APP.DEMO_CHAT プロシージャだけを呼び出す。
 """
 import hmac
 import json
+import urllib.request
 import uuid
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -13,20 +14,49 @@ import snowflake.connector
 import streamlit as st
 from cryptography.hazmat.primitives import serialization
 
+from aizuchi import make_aizuchi
+
 st.set_page_config(page_title="ご当地AI MAYA", page_icon="🌊", layout="centered")
 
 ERRORS = {
-    "daily_cap": "今日はたくさんお話ししたから、MAYAはひと休み中なの。また明日来てね。",
-    "session_cap": "いっぱいお話ししてくれてありがとう。このデモはここまでなんだ。",
-    "too_long": "ちょっと長いみたい。500文字までで教えてね。",
-    "empty": "なにか話しかけてね。",
+    "daily_cap": "今日はたくさんお話ししたので、MAYAはひと休み中です。また明日来てくださいね。",
+    "session_cap": "たくさんお話ししてくれて、ありがとうございました。このデモはここまでです。",
+    "too_long": "ちょっと長いみたいです。500文字までで教えてください。",
+    "empty": "なにか話しかけてくださいね。",
 }
 
 GREETINGS = {
-    "朝": "おはよう。今日は何をするの？",
-    "昼": "こんにちは。今日お昼ご飯何食べるの？もう食べた？",
-    "夜": "こんばんは。今日どんな一日だった？何かいいもの見た？聞いた？",
+    "朝": "おはようございます。今日は何をするんですか？",
+    "昼": "こんにちは。お昼ごはん、何を食べますか？もう食べましたか？",
+    "夜": "こんばんは。今日はどんな一日でしたか？何かいいもの、見たり聞いたりしましたか？",
 }
+
+JMA_URL = "https://www.jma.go.jp/bosai/forecast/data/forecast/280000.json"  # 兵庫県
+
+
+# ---------- 神戸の天気（気象庁の天気予報データ。取れなければ空で続ける） ----------
+@st.cache_data(ttl=1800, show_spinner=False)
+def kobe_weather() -> str:
+    try:
+        req = urllib.request.Request(JMA_URL, headers={"User-Agent": "maya-demo"})
+        with urllib.request.urlopen(req, timeout=4) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        series = data[0]["timeSeries"]
+        parts = []
+        for a in series[0]["areas"]:
+            if a["area"]["code"] == "280010":  # 兵庫県南部
+                parts.append("今日: " + a["weathers"][0].replace("\u3000", " "))
+                if len(a["weathers"]) > 1:
+                    parts.append("あした: " + a["weathers"][1].replace("\u3000", " "))
+        for ts in series[2:]:
+            for a in ts.get("areas", []):
+                if a["area"]["name"] == "神戸" and a.get("temps"):
+                    temps = [x for x in a["temps"] if x != ""]
+                    if len(temps) >= 2:
+                        parts.append(f"神戸の気温: 最低{min(temps, key=float)}度・最高{max(temps, key=float)}度")
+        return "。".join(parts)
+    except Exception:
+        return ""
 
 
 # ---------- 時間帯（見ている人のブラウザのタイムゾーンで判定） ----------
@@ -81,12 +111,21 @@ def get_conn():
     )
 
 
-def chat(text: str, history: str, band: str) -> dict:
+def save_kikigaki(accept: bool) -> dict:
+    cur = get_conn().cursor()
+    try:
+        cur.execute("CALL MAYA_DB.APP.SAVE_KIKIGAKI(%s, %s)", (st.session_state.session_id, accept))
+        return json.loads(cur.fetchone()[0])
+    finally:
+        cur.close()
+
+
+def chat(text: str, history: str, band: str, aizuchi: str) -> dict:
     cur = get_conn().cursor()
     try:
         cur.execute(
-            "CALL MAYA_DB.APP.DEMO_CHAT(%s, %s, %s, %s)",
-            (st.session_state.session_id, text, history, band),
+            "CALL MAYA_DB.APP.DEMO_CHAT(%s, %s, %s, %s, %s, %s)",
+            (st.session_state.session_id, text, history, band, kobe_weather(), aizuchi),
         )
         return json.loads(cur.fetchone()[0])
     finally:
@@ -99,6 +138,7 @@ def start_session() -> None:
     st.session_state.band = band
     st.session_state.ended = False
     st.session_state.article = None
+    st.session_state.kikigaki_decision = None
     st.session_state.messages = [{"role": "assistant", "content": GREETINGS[band]}]
 
 
@@ -128,6 +168,7 @@ with st.expander("MAYAについて"):
         "- 話した内容は**個人情報を自動でマスク**してから、街の知恵として保存されます。\n"
         "- 生の発言データは**24時間以内に自動削除**されます。\n"
         "- 氏名・電話番号・住所などは入力しないでください。\n"
+        "- 天気は気象庁の天気予報を参考にしています。\n"
         "- MAYAは気まぐれなので、話の途中でどこかへ行ってしまうことがあります。\n"
         "- これは検証用のデモです。"
     )
@@ -139,7 +180,30 @@ for m in st.session_state.messages:
 if st.session_state.ended:
     if st.session_state.article:
         show_article(st.session_state.article)
-    st.caption("MAYAはどこかへ行っちゃった。")
+        decision = st.session_state.get("kikigaki_decision")
+        if decision is None:
+            st.markdown("このききがきを、街のみんなの「ききがき集」に残してもいいですか？（お名前などは伏せて残します）")
+            c1, c2 = st.columns(2)
+            if c1.button("いいよ、残して", type="primary", use_container_width=True):
+                try:
+                    st.session_state.kikigaki_decision = save_kikigaki(True).get("status")
+                except Exception:
+                    st.session_state.kikigaki_decision = "error"
+                st.rerun()
+            if c2.button("残さない", use_container_width=True):
+                try:
+                    save_kikigaki(False)
+                except Exception:
+                    pass
+                st.session_state.kikigaki_decision = "discarded"
+                st.rerun()
+        elif decision == "saved":
+            st.success("ききがき集に残しました。ありがとうございます。")
+        elif decision == "discarded":
+            st.info("ききがきは残さずに消しました。")
+        else:
+            st.warning("ごめんなさい、うまく残せませんでした。")
+    st.caption("MAYAはどこかへ行ってしまいました。")
     if st.button("またMAYAとお話しする"):
         start_session()
         st.rerun()
@@ -152,16 +216,19 @@ if prompt := st.chat_input("MAYAに話しかける…", max_chars=500):
         st.markdown(prompt)
 
     with st.chat_message("assistant", avatar="🌊"):
-        with st.spinner("考えてるよ…"):
-            try:
-                res = chat(prompt, history, st.session_state.band)
-            except Exception:
-                res = {"error": "system"}
+        # 話し終えた瞬間にまず相づちを出し、そのあいだに返事を考える
+        aizuchi = make_aizuchi(prompt)
+        bubble = st.empty()
+        bubble.markdown(f"{aizuchi} …" if aizuchi else "…")
+        try:
+            res = chat(prompt, history, st.session_state.band, aizuchi)
+        except Exception:
+            res = {"error": "system"}
         if "error" in res:
-            answer = ERRORS.get(res["error"], "ごめんね、ちょっと調子が悪いみたい。少し待ってから、もう一回話しかけてね。")
+            answer = ERRORS.get(res["error"], "ごめんなさい、ちょっと調子が悪いみたいです。少し待ってから、もう一度話しかけてください。")
         else:
-            answer = res["answer"]
-        st.markdown(answer)
+            answer = f"{aizuchi} {res['answer']}".strip()
+        bubble.markdown(answer)
     st.session_state.messages.append({"role": "assistant", "content": answer})
 
     if res.get("ended"):
