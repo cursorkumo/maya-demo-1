@@ -1,21 +1,20 @@
-"""ご当地AI「MAYA」 - デジタル井戸端会議 (Streamlit in Snowflake)
+"""ご当地AI「MAYA」 公開デモ版 (Streamlit Community Cloud)
 
-会話の中身は MAYA_DB.APP.DEMO_CHAT プロシージャ（公開デモ版と共通）で作る。
+Snowflakeへはデモ専用ユーザー(MAYA_DEMO_SVC)で接続し、
+MAYA_DB.APP.DEMO_CHAT プロシージャだけを呼び出す。
 """
-import io
+import hmac
 import json
+import urllib.request
 import uuid
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+import snowflake.connector
 import streamlit as st
-from snowflake.snowpark.context import get_active_session
+from cryptography.hazmat.primitives import serialization
 
-#try:
-#    from aizuchi import make_aizuchi
-#except ImportError:
-#    def make_aizuchi(text, rng=None):
-#        return "うん…"
+from aizuchi import make_aizuchi
 
 st.set_page_config(page_title="ご当地AI MAYA", page_icon="🌊", layout="centered")
 
@@ -31,6 +30,33 @@ GREETINGS = {
     "昼": "こんにちは。お昼ごはん、何を食べますか？もう食べましたか？",
     "夜": "こんばんは。今日はどんな一日でしたか？何かいいもの、見たり聞いたりしましたか？",
 }
+
+JMA_URL = "https://www.jma.go.jp/bosai/forecast/data/forecast/280000.json"  # 兵庫県
+
+
+# ---------- 神戸の天気（気象庁の天気予報データ。取れなければ空で続ける） ----------
+@st.cache_data(ttl=1800, show_spinner=False)
+def kobe_weather() -> str:
+    try:
+        req = urllib.request.Request(JMA_URL, headers={"User-Agent": "maya-demo"})
+        with urllib.request.urlopen(req, timeout=4) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        series = data[0]["timeSeries"]
+        parts = []
+        for a in series[0]["areas"]:
+            if a["area"]["code"] == "280010":  # 兵庫県南部
+                parts.append("今日: " + a["weathers"][0].replace("\u3000", " "))
+                if len(a["weathers"]) > 1:
+                    parts.append("あした: " + a["weathers"][1].replace("\u3000", " "))
+        for ts in series[2:]:
+            for a in ts.get("areas", []):
+                if a["area"]["name"] == "神戸" and a.get("temps"):
+                    temps = [x for x in a["temps"] if x != ""]
+                    if len(temps) >= 2:
+                        parts.append(f"神戸の気温: 最低{min(temps, key=float)}度・最高{max(temps, key=float)}度")
+        return "。".join(parts)
+    except Exception:
+        return ""
 
 
 # ---------- 時間帯（見ている人のブラウザのタイムゾーンで判定） ----------
@@ -54,43 +80,61 @@ def time_band(hour: int) -> str:
     return "夜"
 
 
-session = get_active_session()
-AUDIO_STAGE = "@MAYA_DB.RAW.AUDIO_STAGE"
+# ---------- 合言葉チェック（QRコードのURLに ?code=... として埋め込む） ----------
+def authorized() -> bool:
+    expected = st.secrets["DEMO_PASSCODE"]
+    if st.session_state.get("authorized"):
+        return True
+    given = st.query_params.get("code", "")
+    if given and hmac.compare_digest(given, expected):
+        st.session_state.authorized = True
+        return True
+    return False
+
+
+@st.cache_resource(ttl=3600)
+def get_conn():
+    sf = st.secrets["snowflake"]
+    key = serialization.load_pem_private_key(sf["private_key"].encode(), password=None)
+    der = key.private_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    return snowflake.connector.connect(
+        account=sf["account"],
+        user=sf["user"],
+        private_key=der,
+        role=sf["role"],
+        warehouse=sf["warehouse"],
+        client_session_keep_alive=True,
+    )
 
 
 def save_kikigaki(accept: bool) -> dict:
-    row = session.sql(
-        "CALL MAYA_DB.APP.SAVE_KIKIGAKI(?, ?)", params=[st.session_state.session_id, accept]
-    ).collect()[0]
-    return json.loads(row[0])
+    cur = get_conn().cursor()
+    try:
+        cur.execute("CALL MAYA_DB.APP.SAVE_KIKIGAKI(%s, %s)", (st.session_state.session_id, accept))
+        return json.loads(cur.fetchone()[0])
+    finally:
+        cur.close()
 
 
 def chat(text: str, history: str, band: str, aizuchi: str) -> dict:
-    row = session.sql(
-        "CALL MAYA_DB.APP.DEMO_CHAT(?, ?, ?, ?, ?, ?)",
-        params=[st.session_state.session_id, text, history, band, "", aizuchi],
-    ).collect()[0]
-    return json.loads(row[0])
-
-
-def transcribe(audio_bytes: bytes) -> str:
-    """音声を暗号化ステージに一時保存→AI_TRANSCRIBEで文字起こし→即削除"""
-    fname = f"{uuid.uuid4()}.wav"
-    session.file.put_stream(io.BytesIO(audio_bytes), f"{AUDIO_STAGE}/{fname}",
-                            auto_compress=False, overwrite=True)
+    cur = get_conn().cursor()
     try:
-        row = session.sql(
-            f"SELECT AI_TRANSCRIBE(TO_FILE('{AUDIO_STAGE}', ?)) AS R", params=[fname]
-        ).collect()[0]
-        res = json.loads(row["R"]) if isinstance(row["R"], str) else row["R"]
-        return (res or {}).get("text", "").strip()
+        cur.execute(
+            "CALL MAYA_DB.APP.DEMO_CHAT(%s, %s, %s, %s, %s, %s)",
+            (st.session_state.session_id, text, history, band, kobe_weather(), aizuchi),
+        )
+        return json.loads(cur.fetchone()[0])
     finally:
-        session.sql(f"REMOVE {AUDIO_STAGE}/{fname}").collect()
+        cur.close()
 
 
 def start_session() -> None:
     band = time_band(local_now().hour)
-    st.session_state.session_id = "sis-" + str(uuid.uuid4())
+    st.session_state.session_id = "demo-" + str(uuid.uuid4())
     st.session_state.band = band
     st.session_state.ended = False
     st.session_state.article = None
@@ -108,37 +152,13 @@ def show_article(a: dict) -> None:
         st.caption("　".join(f"{k}：{v}" for k, v in facts if v))
 
 
-def respond(prompt: str) -> None:
-    history = "\n".join(f"{m['role']}: {m['content']}" for m in st.session_state.messages)
-    st.session_state.messages.append({"role": "user", "content": prompt})
-    with st.chat_message("user"):
-        st.markdown(prompt)
-
-    with st.chat_message("assistant", avatar="🌊"):
-        # 話し終えた瞬間にまず相づちを出し、そのあいだに返事を考える
-        aizuchi = make_aizuchi(prompt)
-        bubble = st.empty()
-        bubble.markdown(f"{aizuchi} …" if aizuchi else "…")
-        try:
-            res = chat(prompt, history, st.session_state.band, aizuchi)
-        except Exception:
-            res = {"error": "system"}
-        if "error" in res:
-            answer = ERRORS.get(res["error"], "ごめんなさい、ちょっと調子が悪いみたいです。少し待ってから、もう一度話しかけてください。")
-        else:
-            answer = f"{aizuchi} {res['answer']}".strip()
-        bubble.markdown(answer)
-    st.session_state.messages.append({"role": "assistant", "content": answer})
-
-    if res.get("ended"):
-        st.session_state.ended = True
-        st.session_state.article = res.get("article")
-        st.rerun()
-
-
 # ---------- UI ----------
 st.title("🌊 ご当地AI MAYA")
-st.caption("ポートアイランドのデジタル井戸端会議")
+st.caption("ポートアイランドのデジタル井戸端会議（デモ版）")
+
+if not authorized():
+    st.warning("このデモはQRコードから開いてください。")
+    st.stop()
 
 if "session_id" not in st.session_state:
     start_session()
@@ -148,6 +168,7 @@ with st.expander("MAYAについて"):
         "- 話した内容は**個人情報を自動でマスク**してから、街の知恵として保存されます。\n"
         "- 生の発言データは**24時間以内に自動削除**されます。\n"
         "- 氏名・電話番号・住所などは入力しないでください。\n"
+        "- 天気は気象庁の天気予報を参考にしています。\n"
         "- MAYAは気まぐれなので、話の途中でどこかへ行ってしまうことがあります。\n"
         "- これは検証用のデモです。"
     )
@@ -188,20 +209,29 @@ if st.session_state.ended:
         st.rerun()
     st.stop()
 
-if hasattr(st, "audio_input"):
-    audio = st.audio_input("声で話しかける")
-    if audio is not None:
-        digest = hash(audio.getvalue())
-        if st.session_state.get("last_audio") != digest:
-            st.session_state.last_audio = digest
-            with st.spinner("聞き取り中…"):
-                try:
-                    heard = transcribe(audio.getvalue())
-                except Exception as e:
-                    heard = ""
-                    st.error(f"文字起こしに失敗しました: {e}")
-            if heard:
-                respond(heard)
-
 if prompt := st.chat_input("MAYAに話しかける…", max_chars=500):
-    respond(prompt)
+    history = "\n".join(f"{m['role']}: {m['content']}" for m in st.session_state.messages)
+    st.session_state.messages.append({"role": "user", "content": prompt})
+    with st.chat_message("user"):
+        st.markdown(prompt)
+
+    with st.chat_message("assistant", avatar="🌊"):
+        # 話し終えた瞬間にまず相づちを出し、そのあいだに返事を考える
+        aizuchi = make_aizuchi(prompt)
+        bubble = st.empty()
+        bubble.markdown(f"{aizuchi} …" if aizuchi else "…")
+        try:
+            res = chat(prompt, history, st.session_state.band, aizuchi)
+        except Exception:
+            res = {"error": "system"}
+        if "error" in res:
+            answer = ERRORS.get(res["error"], "ごめんなさい、ちょっと調子が悪いみたいです。少し待ってから、もう一度話しかけてください。")
+        else:
+            answer = f"{aizuchi} {res['answer']}".strip()
+        bubble.markdown(answer)
+    st.session_state.messages.append({"role": "assistant", "content": answer})
+
+    if res.get("ended"):
+        st.session_state.ended = True
+        st.session_state.article = res.get("article")
+        st.rerun()
