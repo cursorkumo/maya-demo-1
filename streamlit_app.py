@@ -11,11 +11,11 @@ from zoneinfo import ZoneInfo
 import streamlit as st
 from snowflake.snowpark.context import get_active_session
 
-try:
-    from aizuchi import make_aizuchi
-except ImportError:
-    def make_aizuchi(text, rng=None):
-        return "うん…"
+#try:
+#    from aizuchi import make_aizuchi
+#except ImportError:
+#    def make_aizuchi(text, rng=None):
+#        return "うん…"
 
 st.set_page_config(page_title="ご当地AI MAYA", page_icon="🌊", layout="centered")
 
