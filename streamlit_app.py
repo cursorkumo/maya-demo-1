@@ -153,7 +153,7 @@ def show_article(a: dict) -> None:
 
 
 # ---------- UI ----------
-st.title("🌊 ご当地AI 【MAYA】")
+st.title("🌊 ご当地AI【MAYA】")
 st.caption("神戸のデジタル井戸端会議（デモ版）")
 
 if not authorized():
